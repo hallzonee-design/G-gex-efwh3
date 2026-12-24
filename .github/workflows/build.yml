@@ -1,0 +1,66 @@
+name: Build ESP32 CYD Firmware
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch: # Позволяет запускать сборку вручную кнопкой
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 1. Распаковка архива, если он загружен в репозиторий (например, cyd.zip в корне)
+      - name: Unzip source archive (if exists)
+        run: |
+          if [ -f "cyd.zip" ]; then
+            echo "Распаковка cyd.zip..."
+            unzip -o cyd.zip -d ./unpacked
+          else
+            echo "Файл cyd.zip в корне не найден, используем исходники репозитория."
+          fi
+
+      # 2. Установка Arduino CLI и ядра ESP32
+      - name: Setup Arduino CLI
+        uses: arduino/setup-arduino-cli@v1
+
+      - name: Install ESP32 Core and libraries
+        run: |
+          arduino-cli config init
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32
+          # Установка стандартных библиотек (при необходимости добавьте свои)
+          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "ArduinoJson" || true
+
+      # 3. Сборка .bin файла
+      - name: Compile Firmware (.bin)
+        run: |
+          mkdir -p build_output
+          
+          # Если в репозитории есть готовый скрипт сборки, можно вызвать его,
+          # иначе компилируем папку src напрямую через arduino-cli:
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32 \
+            --output-dir ./build_output \
+            ./src
+
+      # 4. Упаковка собранных .bin файлов в cyd.zip
+      - name: Pack .bin into cyd.zip
+        run: |
+          cd build_output
+          # Упаковываем все .bin файлы (или конкретный файл прошивки) в cyd.zip
+          zip -r ../cyd.zip *.bin
+          cd ..
+
+      # 5. Сохранение результата (артефакта cyd.zip)
+      - name: Upload cyd.zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyd-firmware
+          path: cyd.zip
