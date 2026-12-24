@@ -1,11 +1,9 @@
-name: Build ESP32 CYD Firmware
+name: Build CYD Firmware
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
-  workflow_dispatch: # Позволяет запускать сборку вручную кнопкой
+    branches: [ "main", "Главная" ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -15,50 +13,84 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 1. Распаковка архива, если он загружен в репозиторий (например, cyd.zip в корне)
-      - name: Unzip source archive (if exists)
+      - name: Unzip cyd.zip
         run: |
-          if [ -f "cyd.zip" ]; then
-            echo "Распаковка cyd.zip..."
-            unzip -o cyd.zip -d ./unpacked
+          if [ ! -f "cyd.zip" ]; then
+            echo "Ошибка: файл cyd.zip не найден в корне репозитория!"
+            exit 1
+          fi
+          unzip -o cyd.zip -d workspace
+          echo "Содержимое workspace:"
+          ls -la workspace
+
+      - name: Setup Python (for PlatformIO)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install platformio
+
+      - name: Build Firmware
+        run: |
+          cd workspace
+
+          # Ищем папку с platformio.ini (на случай, если архив с вложенной папкой)
+          PIO_DIR=$(find . -name "platformio.ini" -printf '%h\n' | head -n 1)
+
+          if [ -n "$PIO_DIR" ]; then
+            echo "Найден platformio.ini в папке: $PIO_DIR"
+            cd "$PIO_DIR"
+
+            # Сборка прошивки (если есть env cyd - берем его, иначе default)
+            ENV_NAME=$(grep -E '^\[env:' platformio.ini | head -n 1 | sed 's/\[env:\(.*\)\]/\1/' | tr -d '\r')
+            echo "Сборка окружения PlatformIO: $ENV_NAME"
+            pio run -e "$ENV_NAME"
+
+            mkdir -p "$GITHUB_WORKSPACE/build_output"
+            # Копируем все .bin файлы из .pio/build
+            find .pio/build -name "*.bin" -exec cp {} "$GITHUB_WORKSPACE/build_output/" \;
+
           else
-            echo "Файл cyd.zip в корне не найден, используем исходники репозитория."
+            echo "platformio.ini не найден, пробуем собрать через Arduino CLI..."
+            # Ищем главный .ino файл
+            INO_FILE=$(find . -name "*.ino" | head -n 1)
+            if [ -z "$INO_FILE" ]; then
+              echo "Ошибка: ни platformio.ini, ни .ino файла не найдено в cyd.zip!"
+              exit 1
+            fi
+            INO_DIR=$(dirname "$INO_FILE")
+            SKETCH_NAME=$(basename "$INO_FILE" .ino)
+
+            echo "Найден скетч: $INO_DIR/$SKETCH_NAME.ino"
+
+            # Установка Arduino CLI и ядра ESP32
+            curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
+            export PATH="$HOME/bin:$PATH"
+            arduino-cli config init
+            arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+            arduino-cli core update-index
+            arduino-cli core install esp32:esp32
+
+            mkdir -p "$GITHUB_WORKSPACE/build_output"
+            arduino-cli compile \
+              --fqbn esp32:esp32:esp32 \
+              --output-dir "$GITHUB_WORKSPACE/build_output" \
+              "$INO_DIR"
           fi
 
-      # 2. Установка Arduino CLI и ядра ESP32
-      - name: Setup Arduino CLI
-        uses: arduino/setup-arduino-cli@v1
-
-      - name: Install ESP32 Core and libraries
-        run: |
-          arduino-cli config init
-          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core update-index
-          arduino-cli core install esp32:esp32
-          # Установка стандартных библиотек (при необходимости добавьте свои)
-          arduino-cli lib install "Adafruit GFX Library" "Adafruit ILI9341" "ArduinoJson" || true
-
-      # 3. Сборка .bin файла
-      - name: Compile Firmware (.bin)
-        run: |
-          mkdir -p build_output
-          
-          # Если в репозитории есть готовый скрипт сборки, можно вызвать его,
-          # иначе компилируем папку src напрямую через arduino-cli:
-          arduino-cli compile \
-            --fqbn esp32:esp32:esp32 \
-            --output-dir ./build_output \
-            ./src
-
-      # 4. Упаковка собранных .bin файлов в cyd.zip
       - name: Pack .bin into cyd.zip
         run: |
+          ls -la build_output
+          if [ -z "$(ls -A build_output/*.bin 2>/dev/null)" ]; then
+            echo "Ошибка: .bin файлы не были сгенерированы!"
+            exit 1
+          fi
           cd build_output
-          # Упаковываем все .bin файлы (или конкретный файл прошивки) в cyd.zip
           zip -r ../cyd.zip *.bin
-          cd ..
 
-      # 5. Сохранение результата (артефакта cyd.zip)
       - name: Upload cyd.zip artifact
         uses: actions/upload-artifact@v4
         with:
