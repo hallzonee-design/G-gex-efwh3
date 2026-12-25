@@ -8,91 +8,52 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Unzip cyd.zip
+        run: unzip -o cyd.zip -d workspace
+
+      - name: Install Arduino CLI and ESP32 core
+        uses: arduino/setup-arduino-cli@v2
+
+      - name: Install core and libraries
         run: |
-          if [ ! -f "cyd.zip" ]; then
-            echo "Ошибка: файл cyd.zip не найден в корне репозитория!"
-            exit 1
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp32:esp32@2.0.17 --additional-urls $URL
+          arduino-cli lib install "ArduinoJson@7.4.2" "TFT_eSPI@2.5.43" "XPT2046_Touchscreen"
+          LIBS="$(arduino-cli config get directories.user)/libraries"
+          git clone --depth 1 https://github.com/Bodmer/U8g2_for_TFT_eSPI "$LIBS/U8g2_for_TFT_eSPI"
+
+      - name: Build
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+        run: |
+          INO=$(find workspace -name "*.ino" | head -n 1)
+          [ -n "$INO" ] || { echo "Нет .ino в cyd.zip"; exit 1; }
+          DIR=$(dirname "$INO")
+          LIBS="$(arduino-cli config get directories.user)/libraries"
+          cp "$DIR/User_Setup.h" "$LIBS/TFT_eSPI/User_Setup.h"
+          if [ -n "$API_KEY" ]; then
+            sed -i "s|ВСТАВЬТЕ_КЛЮЧ|$API_KEY|" "$INO"
           fi
-          unzip -o cyd.zip -d workspace
-          echo "Содержимое workspace:"
-          ls -la workspace
+          arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=huge_app \
+            --output-dir out "$DIR"
 
-      - name: Setup Python (for PlatformIO)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install PlatformIO
+      - name: Merge into one bin
         run: |
-          python -m pip install --upgrade pip
-          pip install platformio
+          pip install esptool==4.8.1
+          APP=$(ls out/*.ino.bin)
+          BASE=${APP%.bin}
+          BOOT_APP0=$(find ~/.arduino15 -name boot_app0.bin | head -n 1)
+          python -m esptool --chip esp32 merge_bin -o cyd-merged.bin \
+            0x1000 "$BASE.bootloader.bin" \
+            0x8000 "$BASE.partitions.bin" \
+            0xe000 "$BOOT_APP0" \
+            0x10000 "$APP"
 
-      - name: Build Firmware
-        run: |
-          cd workspace
-
-          # Ищем папку с platformio.ini (на случай, если архив с вложенной папкой)
-          PIO_DIR=$(find . -name "platformio.ini" -printf '%h\n' | head -n 1)
-
-          if [ -n "$PIO_DIR" ]; then
-            echo "Найден platformio.ini в папке: $PIO_DIR"
-            cd "$PIO_DIR"
-
-            # Сборка прошивки (если есть env cyd - берем его, иначе default)
-            ENV_NAME=$(grep -E '^\[env:' platformio.ini | head -n 1 | sed 's/\[env:\(.*\)\]/\1/' | tr -d '\r')
-            echo "Сборка окружения PlatformIO: $ENV_NAME"
-            pio run -e "$ENV_NAME"
-
-            mkdir -p "$GITHUB_WORKSPACE/build_output"
-            # Копируем все .bin файлы из .pio/build
-            find .pio/build -name "*.bin" -exec cp {} "$GITHUB_WORKSPACE/build_output/" \;
-
-          else
-            echo "platformio.ini не найден, пробуем собрать через Arduino CLI..."
-            # Ищем главный .ino файл
-            INO_FILE=$(find . -name "*.ino" | head -n 1)
-            if [ -z "$INO_FILE" ]; then
-              echo "Ошибка: ни platformio.ini, ни .ino файла не найдено в cyd.zip!"
-              exit 1
-            fi
-            INO_DIR=$(dirname "$INO_FILE")
-            SKETCH_NAME=$(basename "$INO_FILE" .ino)
-
-            echo "Найден скетч: $INO_DIR/$SKETCH_NAME.ino"
-
-            # Установка Arduino CLI и ядра ESP32
-            curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
-            export PATH="$HOME/bin:$PATH"
-            arduino-cli config init
-            arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-            arduino-cli core update-index
-            arduino-cli core install esp32:esp32
-
-            mkdir -p "$GITHUB_WORKSPACE/build_output"
-            arduino-cli compile \
-              --fqbn esp32:esp32:esp32 \
-              --output-dir "$GITHUB_WORKSPACE/build_output" \
-              "$INO_DIR"
-          fi
-
-      - name: Pack .bin into cyd.zip
-        run: |
-          ls -la build_output
-          if [ -z "$(ls -A build_output/*.bin 2>/dev/null)" ]; then
-            echo "Ошибка: .bin файлы не были сгенерированы!"
-            exit 1
-          fi
-          cd build_output
-          zip -r ../cyd.zip *.bin
-
-      - name: Upload cyd.zip artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: cyd-firmware
-          path: cyd.zip
+          path: cyd-merged.bin
